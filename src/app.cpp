@@ -458,6 +458,13 @@ void setup()
 
     satellite.setMaxPayloadSize(g_cfg.ntnMaxPayloadSize);
 
+    // Last eUICC notification sweep before the NTN data connection comes up. Pending
+    // notifications left on the card get billed as extra traffic on that session.
+    satellite.onBeforeDataConnect([]() {
+        Log.info("Pre-data-connection eUICC notification check");
+        modem.esimCheckNotifications();
+    });
+
     modem.begin();
 
     // Hardware is initialised. Perform the initial connection if configured, or

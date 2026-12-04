@@ -56,6 +56,7 @@ public:
     static int sendTerminalCapability();   // ETSI TS 102 221 TERMINAL CAPABILITY; disables LPAe
     radio_type_t radioEnabled();
     int radioEnable(radio_type_t radio_type);
+    int esimCheckNotifications();   // open a channel, clear pending notifications, close (modem must be at CFUN=1)
 
 private:
 

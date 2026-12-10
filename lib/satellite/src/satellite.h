@@ -22,6 +22,7 @@
 #include "system_error.h"
 #include "cloud_protocol.h"
 
+#include <functional>
 #include <optional>
 
 // Secure UDP Phase 1 (CDS-UDP-v1) wraps the NTN UDP path. Set to 0 to fall back
@@ -130,6 +131,13 @@ public:
         maxPayloadSize_ = size;
     }
 
+    // Called once per connect(), after NTN registration and just before the data
+    // connection (PDP context + socket) is brought up. Runs on the thread driving
+    // process(), so it may issue AT commands.
+    void onBeforeDataConnect(std::function<void()> hook) {
+        beforeDataConnectHook_ = std::move(hook);
+    }
+
     // Provide the location used for the NTN location fix (AT+QNWCFG="ntn_locfix").
     // Stores the coordinates so begin() can program them into the modem before
     // NTN registration. Must be called before begin() to take effect on the
@@ -217,6 +225,9 @@ private:
 
     size_t maxPayloadSize_ = 0;
     constrained::CloudProtocol proto_;
+
+    std::function<void()> beforeDataConnectHook_;
+    bool beforeDataConnectHookRan_ = false; // reset by connect(), so the hook runs once per connect
 
     // Which byte transport tx()/receive uses under the constrained protocol.
     //   NTN_AT_SOCKET: app-owned modem, hex encode + AT+QISENDEX / AT+QIRD.

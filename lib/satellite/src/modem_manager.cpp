@@ -649,6 +649,21 @@ int ModemManager::sendTerminalCapability() {
     return SYSTEM_ERROR_NONE;
 }
 
+int ModemManager::esimCheckNotifications() {
+    // Standalone sweep that manages its own channel. Used after the post-switch modem
+    // refresh and again just before the NTN data connection comes up, to catch
+    // notifications the eUICC listed after the post-enable sweep ran.
+    SCOPE_GUARD({
+        closeSimChannel();
+    });
+    int r = openSimChannel();
+    if (r != RESP_OK) {
+        Log.error("Failed to open SIM channel. Skipping eUICC notification check.");
+        return r;
+    }
+    return esimClearNotifications();
+}
+
 int ModemManager::refreshModem(int radioType) {
     // Single modem power cycle so it re-reads the now-active eUICC profile.
     // Sets iotopmode while powered down, unless RADIO_UNKNOWN was specified.
@@ -821,6 +836,13 @@ int ModemManager::enableDisableProfile(int type, char* specifiedIccid, int radio
         Log.error("Profile switch verification FAILED: active=%s expected=%s", iccid, toEnable);
         return ENABLE_DISABLE_VERIFY_FAILED;
     }
+
+    // The sweep above occasionally finds an empty list, and the two notifications for
+    // this switch only show up once the modem power cycle has refreshed the card. Check
+    // again now, before the modem registers on the new network.
+    closeSimChannel(); // the CFUN cycle dropped it
+    Log.info("Post-refresh eUICC notification check");
+    esimCheckNotifications();
 
     getICCID(iccid, /* log */ true);
     return ENABLE_DISABLE_SUCCESS;

@@ -528,6 +528,7 @@ int Satellite::processCellularTransport() {
 int Satellite::connect() {
     nwConnectionDesired_ = NW_STATE_CONNECT;
     nwConnected_ = NW_CONNECTED_INIT;
+    beforeDataConnectHookRan_ = false;
 
     int cfunVal = -1;
     if ( RESP_OK == Cellular.command(cbCFUN, &cfunVal, 180000, "AT+CFUN?") && cfunVal != 1 ) {
@@ -553,6 +554,11 @@ int Satellite::connectImpl() {
     lastConnectAttempt = millis();
 
     if (!ntnInit_) {
+        if (beforeDataConnectHook_ && !beforeDataConnectHookRan_) {
+            beforeDataConnectHookRan_ = true;
+            beforeDataConnectHook_();
+        }
+
         int r = 0;
 #if USE_NON_IP
         r = Cellular.command(2000, "AT+QCFGEXT=\"nipdcfg\",0,\"particle.io\"");

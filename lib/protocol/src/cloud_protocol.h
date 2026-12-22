@@ -59,6 +59,20 @@ public:
 
     int subscribe(int code, OnEvent onEvent);
 
+    // Device-initiated requests (e.g. publishes) still waiting for a cloud
+    // response. Responses are only processed while the transport is up.
+    size_t pendingRequests() const {
+        return channel_.pendingRequests();
+    }
+
+    // Called once for every cloud-initiated request received (event,
+    // diagnostics, ...), before it is handled. Not called for responses/ACKs
+    // to device-initiated requests. `type` is the RequestType.
+    typedef std::function<void(unsigned type)> OnRequestReceived;
+    void onRequestReceived(OnRequestReceived fn) {
+        onRequestReceived_ = std::move(fn);
+    }
+
 private:
     enum class State {
         NEW,
@@ -69,6 +83,7 @@ private:
     MessageChannel channel_;
     CloudProtocolConfig conf_;
     Map<int, OnEvent> subscrs_;
+    OnRequestReceived onRequestReceived_;
     State state_;
 
     int publishImpl(int code, std::optional<Variant> data);

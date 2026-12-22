@@ -124,6 +124,13 @@ public:
         return proto_.subscribe(code, std::move(onEvent));
     }
 
+    // Publishes handed to the modem whose cloud response hasn't arrived yet.
+    // disconnect() cancels them, and an uplink still queued in the modem may
+    // never be transmitted, so wait for this to reach 0 before tearing down.
+    size_t pendingRequests() const {
+        return proto_.pendingRequests();
+    }
+
     int getGNSSLocation(unsigned int maxFixWaitTimeMs = 120000);
     int publishLocation();
 
@@ -136,6 +143,19 @@ public:
     // process(), so it may issue AT commands.
     void onBeforeDataConnect(std::function<void()> hook) {
         beforeDataConnectHook_ = std::move(hook);
+    }
+
+    // Called for every cloud-initiated request (event, diagnostics, ...)
+    // received over the NTN satellite link. Not called for requests received
+    // over the constrained-protocol-over-cellular transport, or for
+    // responses/ACKs. Used by the app to count billable NTN downlinks.
+    void onNtnDownlinkRequest(std::function<void(unsigned type)> hook) {
+        ntnDownlinkHook_ = std::move(hook);
+        proto_.onRequestReceived([this](unsigned type) {
+            if (transportMode_ == TransportMode::NTN_AT_SOCKET && ntnDownlinkHook_) {
+                ntnDownlinkHook_(type);
+            }
+        });
     }
 
     // Provide the location used for the NTN location fix (AT+QNWCFG="ntn_locfix").
@@ -227,6 +247,7 @@ private:
     constrained::CloudProtocol proto_;
 
     std::function<void()> beforeDataConnectHook_;
+    std::function<void(unsigned type)> ntnDownlinkHook_;
     bool beforeDataConnectHookRan_ = false; // reset by connect(), so the hook runs once per connect
 
     // Which byte transport tx()/receive uses under the constrained protocol.

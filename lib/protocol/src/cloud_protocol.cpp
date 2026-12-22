@@ -168,6 +168,9 @@ int CloudProtocol::publishImpl(int code, std::optional<Variant> data) {
 }
 
 int CloudProtocol::receiveRequest(unsigned type, util::Buffer data, MessageChannel::OnResponse onResp) {
+    if (onRequestReceived_) {
+        onRequestReceived_(type);
+    }
     switch (type) {
     case RequestType::EVENT: {
         CHECK(receiveEventRequest(std::move(data), std::move(onResp)));

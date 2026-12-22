@@ -88,8 +88,9 @@ AppConfig g_cfg = {
     /* startOnCellular                */ false,
     /* constrainedProtocolOnCellular  */ false,
     /* ltePublishIntervalS            */ 60,
-    /* ntnPublishIntervalS            */ 3 * 60,
     /* vitalsIntervalS                */ 10 * 60,
+    /* ntnVitalsEnabled               */ false,
+    /* ntnDataOpBudget                */ 100,
     /* ntnMaxPayloadSize              */ 256,
     /* cellularDisconnectedTimeoutS   */ 10 * 60,
     /* satelliteConnectedTimeoutS     */ 10 * 60,
@@ -106,6 +107,18 @@ AppConfig g_cfg = {
 };
 
 
+uint32_t ntnBackoffIntervalS(uint32_t elapsedS) {
+    static_assert(sizeof(kNtnBackoff) > 0, "kNtnBackoff needs at least one row");
+    uint32_t interval = kNtnBackoff[(sizeof(kNtnBackoff) / sizeof(kNtnBackoff[0])) - 1].intervalS;
+    for (const auto& step : kNtnBackoff) {
+        if (step.untilS == 0 || elapsedS < step.untilS) {
+            interval = step.intervalS;
+            break;
+        }
+    }
+    return (interval < (uint32_t)NTN_PUBLISH_INTERVAL_MIN_S) ? NTN_PUBLISH_INTERVAL_MIN_S : interval;
+}
+
 void loadAppConfig() {
     // Source every setting from its environment variable (env.json). Each helper
     // leaves the compiled default in place when the variable is absent or
@@ -116,8 +129,9 @@ void loadAppConfig() {
     applyBoolEnv     ("START_ON_CELLULAR",                  g_cfg.startOnCellular);
     applyBoolEnv     ("CONSTRAINED_PROTOCOL_ON_CELLULAR",   g_cfg.constrainedProtocolOnCellular);
     applyU32Env      ("LTE_PUBLISH_INTERVAL_S",             g_cfg.ltePublishIntervalS);
-    applyU32Env      ("NTN_PUBLISH_INTERVAL_S",             g_cfg.ntnPublishIntervalS);
     applyU32Env      ("VITALS_INTERVAL_S",                  g_cfg.vitalsIntervalS);
+    applyBoolEnv     ("NTN_VITALS_ENABLED",                 g_cfg.ntnVitalsEnabled);
+    applyU32Env      ("NTN_DATA_OP_BUDGET",                 g_cfg.ntnDataOpBudget);
     applyU32Env      ("NTN_MAX_PAYLOAD_SIZE",               g_cfg.ntnMaxPayloadSize);
     applyU32Env      ("CELLULAR_DISCONNECTED_TIMEOUT_S",    g_cfg.cellularDisconnectedTimeoutS);
     applyU32Env      ("SATELLITE_CONNECTED_TIMEOUT_S",      g_cfg.satelliteConnectedTimeoutS);
@@ -149,12 +163,6 @@ void loadAppConfig() {
         g_cfg.lteEnabled = true;
     }
 
-    if (g_cfg.ntnPublishIntervalS < NTN_PUBLISH_INTERVAL_MIN_S) {
-        cfgLog.warn("NTN publish interval %lus is below the NTN allowed floor of 30s, raising it to 30s",
-            (unsigned long)g_cfg.ntnPublishIntervalS);
-        g_cfg.ntnPublishIntervalS = NTN_PUBLISH_INTERVAL_MIN_S;
-    }
-
     cfgLog.info("App config:");
     cfgLog.info("  lteEnabled=%s ntnEnabled=%s startOnCellular=%s constrainedProtoOnCell=%s initialOnlineTimeoutS=%lus",
         g_cfg.lteEnabled ? "true" : "false",
@@ -162,11 +170,21 @@ void loadAppConfig() {
         g_cfg.startOnCellular ? "true" : "false",
         g_cfg.constrainedProtocolOnCellular ? "true" : "false",
         (unsigned long)g_cfg.initialOnlineTimeoutS);
-    cfgLog.info("  publish: lte=%lus ntn=%lus vitals=%lus ntnMaxBytes=%lu",
+    cfgLog.info("  publish: lte=%lus vitals=%lus ntnVitals=%s ntnMaxBytes=%lu ntnOpBudget=%lu%s",
         (unsigned long)g_cfg.ltePublishIntervalS,
-        (unsigned long)g_cfg.ntnPublishIntervalS,
         (unsigned long)g_cfg.vitalsIntervalS,
-        (unsigned long)g_cfg.ntnMaxPayloadSize);
+        g_cfg.ntnVitalsEnabled ? "true" : "false",
+        (unsigned long)g_cfg.ntnMaxPayloadSize,
+        (unsigned long)g_cfg.ntnDataOpBudget,
+        g_cfg.ntnDataOpBudget == 0 ? " (unlimited)" : "");
+    for (const auto& step : kNtnBackoff) {
+        if (step.untilS) {
+            cfgLog.info("  ntn backoff: until %lus every %lus",
+                (unsigned long)step.untilS, (unsigned long)step.intervalS);
+        } else {
+            cfgLog.info("  ntn backoff: then every %lus", (unsigned long)step.intervalS);
+        }
+    }
     cfgLog.info("  switch timeouts: cellDis=%lus satCon=%lus satDis=%lus",
         (unsigned long)g_cfg.cellularDisconnectedTimeoutS,
         (unsigned long)g_cfg.satelliteConnectedTimeoutS,

@@ -31,7 +31,8 @@ description: |
 
   Key Features:
   - NTN (satellite) operation at a fixed location without GNSS
-  - Periodic publishing in both NTN and LTE-M mode
+  - Periodic publishing in LTE-M mode, and a backoff publish schedule in NTN mode that starts fast for demos and slows down to save data ops
+  - A persistent NTN data-op counter that stops satellite use before the free-tier budget (100 ops) is exceeded
   - LTE to NTN fallback when LTE publishes fail beyond a configured timeout or LTE connectivity is unavailable
   - NTN to LTE recovery via periodic LTE retry
   - eSIM profile switching between the LTE and NTN profiles

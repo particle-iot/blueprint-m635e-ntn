@@ -39,8 +39,17 @@
 //
 // NTN rate limit: a single bucket covers every constrained-protocol event
 // (including vitals) regardless of transport, gated by
-// g_cfg.ntnPublishIntervalS. LTE Particle.publish is not rate-limited at the
-// app layer (the cloud enforces its own limits).
+// NTN_PUBLISH_INTERVAL_MIN_S. LTE Particle.publish is not rate-limited at the
+// app layer (the cloud enforces its own limits). The NTN publish cadence
+// itself comes from the kNtnBackoff schedule in the app loop.
+//
+// NTN data-op budget: every send over the satellite radio is counted in
+// ntnBudget (saved to flash) BEFORE it is handed to the modem, so a send that
+// errors after transmit is still counted; a send the library rejects before
+// any AT traffic (too large, secure-layer failure) is refunded. The send that
+// uses the last op gets `"budget_exhausted": true` added to its payload (map
+// payloads only); after that every NTN send is refused. Constrained-protocol
+// sends over LTE are not billed and are never counted.
 //
 // NTN size cap: enforced inside the satellite library (MessageChannel checks
 // header + body against the on-wire cap minus the Secure UDP frame overhead
@@ -61,6 +70,7 @@ public:
         uint32_t dropped     = 0; // no radio connected at publish time
         uint32_t oversized   = 0; // library returned Error::TOO_LARGE
         uint32_t rateLimited = 0; // bucket gap not yet elapsed
+        uint32_t budgetBlocked = 0; // NTN data-op budget would be exceeded
         uint32_t unknownEvent = 0; // name not in kEvents (used kDefaultNtnEventCode on NTN)
         // Secure-UDP failures, split from ntnFail: a flash fault or an
         // exhausted counter needs different remediation than a radio problem.
@@ -72,6 +82,8 @@ public:
 
     // Returns 0 on accepted send (LTE) / AT-accepted send (NTN). Negative on
     // any rejection; the reason is reflected in stats().
+    // Returns SYSTEM_ERROR_LIMIT_EXCEEDED when rate-limited (retry later) and
+    // SYSTEM_ERROR_NOT_ALLOWED when blocked by the NTN data-op budget.
     int publish(const char* name, const particle::Variant& data);
 
     const Stats& stats() const { return stats_; }
@@ -89,10 +101,11 @@ private:
 
     // Constrained-protocol send path shared by the satellite branch and the
     // CONSTRAINED_PROTOCOL_ON_CELLULAR cellular branch: rate-limit gate,
-    // sat_.publish(), result-to-stats mapping. `via` labels the transport in
-    // logs.
+    // budget gate (billable sends only), sat_.publish(), result-to-stats
+    // mapping. `via` labels the transport in logs; `billable` is true only
+    // for sends over the satellite radio.
     int publishConstrained(const char* name, uint8_t code,
-        const particle::Variant& data, const char* via);
+        const particle::Variant& data, const char* via, bool billable);
 };
 
 extern AppPublisher publisher;

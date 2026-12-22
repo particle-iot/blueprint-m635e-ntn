@@ -19,6 +19,7 @@
 
 #include "app_config.h"
 #include "app_events.h"
+#include "ntn_budget.h"
 
 namespace {
 Logger pubLog("app.pub");
@@ -71,7 +72,8 @@ int AppPublisher::publish(const char* name, const particle::Variant& data) {
                 pubLog.warn("publish '%s': constrained-protocol transport not up, dropped", name);
                 return SYSTEM_ERROR_INVALID_STATE;
             }
-            return publishConstrained(name, code, data, "CP-over-LTE");
+            return publishConstrained(name, code, data, "CP-over-LTE",
+                false /* billable */);
         }
         bool ok = Particle.publish(name, data);
         if (ok) {
@@ -90,7 +92,8 @@ int AppPublisher::publish(const char* name, const particle::Variant& data) {
             pubLog.warn("publish '%s': NTN not connected, dropped", name);
             return SYSTEM_ERROR_INVALID_STATE;
         }
-        return publishConstrained(name, code, data, "NTN");
+        return publishConstrained(name, code, data, "NTN",
+            true /* billable */);
     }
 
     // Radio not yet selected.
@@ -100,7 +103,7 @@ int AppPublisher::publish(const char* name, const particle::Variant& data) {
 }
 
 int AppPublisher::publishConstrained(const char* name, uint8_t code,
-        const particle::Variant& data, const char* via) {
+        const particle::Variant& data, const char* via, bool billable) {
     // Single rate-limit bucket: every constrained-protocol event (including
     // vitals) is gated by the same minimum gap, regardless of transport.
     const uint32_t now = millis();
@@ -112,7 +115,52 @@ int AppPublisher::publishConstrained(const char* name, uint8_t code,
         return SYSTEM_ERROR_LIMIT_EXCEEDED;
     }
 
-    int r = sat_.publish(code, data);
+    const particle::Variant* payload = &data;
+    particle::Variant marked;
+    bool lastOp = false;
+    if (billable) {
+        if (!ntnBudget.canSpend()) {
+            ++stats_.budgetBlocked;
+            pubLog.warn("%s publish '%s' blocked: NTN data-op budget used (%lu/%lu)",
+                via, name, (unsigned long)ntnBudget.used(), (unsigned long)ntnBudget.budget());
+            return SYSTEM_ERROR_NOT_ALLOWED;
+        }
+        // The send that uses the last op tells the cloud the budget is used.
+        lastOp = ntnBudget.lastOpPending();
+        if (lastOp) {
+            if (data.isMap()) {
+                marked = data;
+                marked.set("budget_exhausted", true);
+                payload = &marked;
+            }
+            pubLog.warn("%s publish '%s' uses the last NTN data op (%lu/%lu)%s",
+                via, name, (unsigned long)ntnBudget.budget(), (unsigned long)ntnBudget.budget(),
+                data.isMap() ? "; marked budget_exhausted" : "; payload is not a map, not marked");
+        }
+        // Count the op and save it BEFORE the send: a send that fails after
+        // the modem transmits is still billed.
+        ntnBudget.spend();
+    }
+
+    int r = sat_.publish(code, *payload);
+    if (r == SYSTEM_ERROR_TOO_LARGE && payload == &marked) {
+        // The budget_exhausted marker pushed the payload over the cap; the
+        // library rejected it before any AT traffic. Send it unmarked rather
+        // than losing the last op's data.
+        pubLog.warn("%s publish '%s' too large with budget_exhausted marker; sending unmarked",
+            via, name);
+        r = sat_.publish(code, data);
+    }
+    if (billable && (r == SYSTEM_ERROR_TOO_LARGE || r == SYSTEM_ERROR_FLASH_IO ||
+            r == SYSTEM_ERROR_OUT_OF_RANGE)) {
+        // Rejected before reaching the modem: never billed.
+        ntnBudget.refund();
+    }
+    // Any attempt that reached the library starts the rate-limit gap: a
+    // billed op that failed must not be retried immediately.
+    if (billable) {
+        ntnLastSendMs_ = now ? now : 1;
+    }
     if (r == 0) {
         ntnLastSendMs_ = now ? now : 1; // avoid the "never sent" sentinel
         ++stats_.ntnOk;
@@ -145,7 +193,15 @@ int AppPublisher::publishConstrained(const char* name, uint8_t code,
 }
 
 void AppPublisher::logStats() const {
-    pubLog.info("stats: lte=%lu/%lu ntn=%lu/%lu drop=%lu over=%lu rl=%lu unk=%lu pfail=%lu cex=%lu",
+    if (ntnBudget.unlimited()) {
+        pubLog.info("ntnOps: %lu used (unlimited) sess=%lu",
+            (unsigned long)ntnBudget.used(), (unsigned long)ntnBudget.sessionOps());
+    } else {
+        pubLog.info("ntnOps: %lu/%lu used, %ld remaining, sess=%lu",
+            (unsigned long)ntnBudget.used(), (unsigned long)ntnBudget.budget(),
+            (long)ntnBudget.remaining(), (unsigned long)ntnBudget.sessionOps());
+    }
+    pubLog.info("stats: lte=%lu/%lu ntn=%lu/%lu drop=%lu over=%lu rl=%lu bud=%lu unk=%lu pfail=%lu cex=%lu",
         (unsigned long)stats_.lteOk,
         (unsigned long)(stats_.lteOk + stats_.lteFail),
         (unsigned long)stats_.ntnOk,
@@ -153,6 +209,7 @@ void AppPublisher::logStats() const {
         (unsigned long)stats_.dropped,
         (unsigned long)stats_.oversized,
         (unsigned long)stats_.rateLimited,
+        (unsigned long)stats_.budgetBlocked,
         (unsigned long)stats_.unknownEvent,
         (unsigned long)stats_.persistFailed,
         (unsigned long)stats_.counterExhausted);

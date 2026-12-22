@@ -22,6 +22,7 @@
 #include "app_publisher.h"
 #include "diag_query/diag_query.h"
 #include "request_handler.h"
+#include "ntn_budget.h"
 
 SYSTEM_MODE(SEMI_AUTOMATIC);
 
@@ -46,6 +47,7 @@ enum class AppState {
     SatelliteOnline,   // connected on NTN; publishing on the NTN interval
     SwitchToSatellite, // tear down cloud + cellular, enable the Satellite radio
     SwitchToCellular,  // tear down satellite, enable the Cellular radio
+    NtnBudgetIdle,     // NTN budget used and LTE disabled: no radio to use
     Fault              // error / recovery (modem-reset escalation hook)
 };
 
@@ -53,8 +55,15 @@ static AppState appState = AppState::Start;
 static bool stateEntry = true;   // true on the first loop() after a transition
 uint32_t stateEnterTime = 0;     // millis() when the current state was entered
 
-uint32_t lastPublish = 0;
+uint32_t lastPublish = 0;      // last LTE publish tick (millis())
 uint32_t lastVitals = 0;
+// NTN backoff schedule state (see kNtnBackoff in app_config.h). Not persisted:
+// a reboot starts the schedule over.
+uint32_t ntnScheduleStartMs = 0; // millis() of the first NTN attach this boot; 0 = not yet
+uint32_t lastNtnPublish = 0;     // millis() of the last NTN publish tick
+uint32_t ntnNextIntervalS = 0;   // interval chosen at the last NTN publish
+bool ntnVitalsPending = false;   // NTN vitals queued (NTN_VITALS_ENABLED)
+bool ntnVitalsQueued = false;    // NTN vitals already queued this boot (never reset)
 uint32_t radioTime = 0;        // millis() when the current radio was enabled
 uint32_t connStateSince = 0;   // millis() when the current connected/disconnected state began
 
@@ -78,6 +87,7 @@ const char* stateName(AppState s) {
         case AppState::SatelliteOnline:   return "SatelliteOnline";
         case AppState::SwitchToSatellite: return "SwitchToSatellite";
         case AppState::SwitchToCellular:  return "SwitchToCellular";
+        case AppState::NtnBudgetIdle:     return "NtnBudgetIdle";
         case AppState::Fault:             return "Fault";
         default:                          return "Unknown";
     }
@@ -101,7 +111,7 @@ bool onEntry() {
 // Should we leave Cellular for Satellite? Driven by the disconnect timer (or the
 // force flag for bench testing). Never true if NTN is disabled in config.
 bool cellularShouldSwitchToSatellite() {
-    if (!g_cfg.ntnEnabled) {
+    if (!g_cfg.ntnEnabled || ntnBudget.exhausted()) {
         return false;
     }
     if (g_cfg.forceCellularToSatelliteSwitch) {
@@ -198,9 +208,14 @@ bool activeRadioConnected() {
     }
 }
 
+// Interval and last-publish time of the active radio's publish schedule.
 uint32_t activePublishIntervalS() {
-    return (modem.radioEnabled() == RADIO_SATELLITE) ? g_cfg.ntnPublishIntervalS
+    return (modem.radioEnabled() == RADIO_SATELLITE) ? ntnNextIntervalS
                                                      : g_cfg.ltePublishIntervalS;
+}
+
+uint32_t activeLastPublish() {
+    return (modem.radioEnabled() == RADIO_SATELLITE) ? lastNtnPublish : lastPublish;
 }
 
 const char* accessTechName(hal_net_access_tech_t rat) {
@@ -306,7 +321,7 @@ static particle::Variant collectVitals() {
     return diag;
 }
 
-static void publishVitals() {
+static int publishVitals() {
     // TODO: This is published as a generic event right now, but constrained device
     // service should be updated to handle these properly as a DIAGNOSTICS message 
     // and processed the same as non NTN vitals. 
@@ -314,10 +329,13 @@ static void publishVitals() {
     vitals.set("cmd", "vitals");
     vitals.set("time", (unsigned int)Time.now());
     vitals.set("diag", collectVitals());
-    publisher.publish("vitals", vitals);
+    vitals.set("budget_remaining", (int)ntnBudget.remaining()); // -1 = unlimited
+    return publisher.publish("vitals", vitals);
 }
 
-static void runPublishTick() {
+// LTE publish tick: vitals on every (re)connect plus every VITALS_INTERVAL_S,
+// app data every LTE_PUBLISH_INTERVAL_S.
+static void runLtePublishTick() {
     bool firstPublish = onEntry();
     uint32_t now = millis();
 
@@ -331,10 +349,124 @@ static void runPublishTick() {
 
     if (firstPublish) {
         lastPublish = now;
-    } else if (now - lastPublish > activePublishIntervalS() * 1000UL) {
+    } else if (now - lastPublish > g_cfg.ltePublishIntervalS * 1000UL) {
         appPublishData();
         lastPublish = now;
     }
+}
+
+// NTN publish tick, driven by the kNtnBackoff schedule. Only the first NTN
+// attach after boot publishes immediately; later reattaches (e.g. after an LTE
+// retry) publish only once the scheduled interval has elapsed, so reconnects
+// don't cost extra data ops. Periodic vitals are never sent over NTN.
+static void runNtnPublishTick() {
+    onEntry(); // consume the state-entry flag; a reattach is not a publish trigger
+    const uint32_t now = millis();
+
+    if (ntnScheduleStartMs == 0) {
+        // First NTN attach this boot: start the schedule and publish now.
+        ntnScheduleStartMs = now ? now : 1;
+        ntnNextIntervalS = ntnBackoffIntervalS(0);
+        lastNtnPublish = now;
+        Log.info("NTN schedule started; next publish in %lus", (unsigned long)ntnNextIntervalS);
+        appPublishData();
+        // Once per boot: a schedule restart (resetNtnBudget) doesn't resend.
+        if (g_cfg.ntnVitalsEnabled && !ntnVitalsQueued) {
+            ntnVitalsPending = true;
+            ntnVitalsQueued = true;
+        }
+        return;
+    }
+
+    if (now - lastNtnPublish >= ntnNextIntervalS * 1000UL) {
+        const uint32_t elapsedS = (now - ntnScheduleStartMs) / 1000UL;
+        ntnNextIntervalS = ntnBackoffIntervalS(elapsedS);
+        lastNtnPublish = now;
+        Log.info("NTN scheduled publish at +%lus; next in %lus",
+            (unsigned long)elapsedS, (unsigned long)ntnNextIntervalS);
+        appPublishData();
+        return;
+    }
+
+    // Once-per-boot NTN vitals (NTN_VITALS_ENABLED). Sent after the first
+    // app-data publish once the 30 s rate-limit gap allows; retried only while
+    // rate-limited, so a failed send is never retried (it is already billed).
+    if (ntnVitalsPending &&
+            now - lastNtnPublish >= (NTN_PUBLISH_INTERVAL_MIN_S + 1) * 1000UL) {
+        if (publishVitals() != SYSTEM_ERROR_LIMIT_EXCEEDED) {
+            ntnVitalsPending = false;
+        }
+    }
+}
+
+enum class NtnBudgetState {
+    Ok,        // budget left: publish normally
+    Draining,  // budget used: no more sends, waiting for the cloud to respond
+    Leave,     // budget used and nothing pending: turn the satellite radio off
+};
+
+// How long to keep the NTN session up after the final op so the modem can
+// transmit it and the cloud response can arrive. Matches the protocol's
+// default request timeout.
+static constexpr uint32_t kNtnDrainTimeoutMs = 60000;
+
+// Called while on NTN. Once the budget is used (the last publish carried
+// "budget_exhausted": true), keeps the session up until every pending publish
+// has been answered (or kNtnDrainTimeoutMs), because tearing down right after
+// SEND OK cancels the request and can drop an uplink the modem hasn't
+// transmitted yet.
+static NtnBudgetState ntnBudgetCheck() {
+    static uint32_t drainStartMs = 0;
+    if (!ntnBudget.exhausted()) {
+        drainStartMs = 0;
+        return NtnBudgetState::Ok;
+    }
+
+    const size_t pending = satellite.pendingRequests();
+    if (drainStartMs == 0) {
+        drainStartMs = millis() ? millis() : 1;
+        if (pending) {
+            Log.info("NTN budget used; waiting up to %lus for %u pending publish response(s) "
+                "before turning off the satellite radio",
+                (unsigned long)(kNtnDrainTimeoutMs / 1000), (unsigned)pending);
+        }
+    }
+    const bool timedOut = millis() - drainStartMs >= kNtnDrainTimeoutMs;
+    if (pending && !timedOut) {
+        return NtnBudgetState::Draining;
+    }
+    if (pending) {
+        Log.warn("Timed out waiting for %u publish response(s)", (unsigned)pending);
+    }
+    drainStartMs = 0;
+    Log.warn("NTN data-op budget used (%lu/%lu); satellite radio disabled until the "
+        "budget is reset (resetNtnBudget function over LTE, or change NTN_DATA_OP_BUDGET)",
+        (unsigned long)ntnBudget.used(), (unsigned long)ntnBudget.budget());
+    return NtnBudgetState::Leave;
+}
+
+// Leave NTN once the budget is used: go to LTE if enabled, otherwise idle with
+// the satellite radio off.
+static void leaveNtnForBudget() {
+    if (g_cfg.lteEnabled) {
+        transitionTo(AppState::SwitchToCellular);
+    } else {
+        transitionTo(AppState::NtnBudgetIdle);
+    }
+}
+
+// Particle.variable / Particle.function handlers (reachable over LTE only).
+static int ntnBudgetRemainingVar() {
+    return (int)ntnBudget.remaining(); // -1 = unlimited
+}
+
+// Reset the op count and restart the NTN publish schedule, so the next NTN
+// attach publishes immediately again.
+static int resetNtnBudgetFn(String /* arg */) {
+    ntnBudget.reset();
+    ntnScheduleStartMs = 0;
+    ntnVitalsPending = false;
+    return 0;
 }
 
 // Tracks how long the active radio has been continuously connected or
@@ -381,10 +513,22 @@ void logStatusLine(bool force = false) {
 
     if (off < sizeof(line) && activeRadioConnected()) {
         uint32_t intervalMs = activePublishIntervalS() * 1000UL;
-        uint32_t sinceLast = millis() - lastPublish;
+        uint32_t sinceLast = millis() - activeLastPublish();
         uint32_t untilNextS = (sinceLast >= intervalMs) ? 0 : (intervalMs - sinceLast) / 1000UL;
         off += snprintf(line + off, sizeof(line) - off,
             "[Publish in: %lus]", (unsigned long)untilNextS);
+    }
+
+    // NTN data-op budget.
+    if (off < sizeof(line)) {
+        if (ntnBudget.unlimited()) {
+            off += snprintf(line + off, sizeof(line) - off, "[NTN ops: %lu/unlimited, sess %lu]",
+                (unsigned long)ntnBudget.used(), (unsigned long)ntnBudget.sessionOps());
+        } else {
+            off += snprintf(line + off, sizeof(line) - off, "[NTN ops: %lu/%lu, sess %lu]",
+                (unsigned long)ntnBudget.used(), (unsigned long)ntnBudget.budget(),
+                (unsigned long)ntnBudget.sessionOps());
+        }
     }
 
     // NTN signal / band, refreshed by satellite.process().
@@ -458,6 +602,20 @@ void setup()
 
     satellite.setMaxPayloadSize(g_cfg.ntnMaxPayloadSize);
 
+    // NTN data-op budget: load the saved count (resets if NTN_DATA_OP_BUDGET
+    // changed). Cloud-initiated requests over NTN cost 2 ops: the downlink
+    // plus the response uplink.
+    ntnBudget.begin(g_cfg.ntnDataOpBudget);
+    satellite.onNtnDownlinkRequest([](unsigned type) {
+        ntnBudget.spend(2);
+        Log.info("NTN downlink request (type %u): counted 2 data ops (%lu used)",
+            type, (unsigned long)ntnBudget.used());
+    });
+
+    // Budget visibility and reset, reachable over LTE.
+    Particle.variable("ntnBudgetRemaining", ntnBudgetRemainingVar);
+    Particle.function("resetNtnBudget", resetNtnBudgetFn);
+
     // Last eUICC notification sweep before the NTN data connection comes up. Pending
     // notifications left on the card get billed as extra traffic on that session.
     satellite.onBeforeDataConnect([]() {
@@ -516,7 +674,15 @@ void loop()
         // --------------------------------------------------------------------
         case AppState::Start:
         {
-            if (g_cfg.startOnCellular && g_cfg.lteEnabled) {
+            if (ntnBudget.exhausted() && !g_cfg.lteEnabled) {
+                transitionTo(AppState::NtnBudgetIdle);
+                break;
+            }
+            if (ntnBudget.exhausted()) {
+                Log.warn("NTN data-op budget used (%lu/%lu); starting on Cellular",
+                    (unsigned long)ntnBudget.used(), (unsigned long)ntnBudget.budget());
+            }
+            if ((g_cfg.startOnCellular || ntnBudget.exhausted()) && g_cfg.lteEnabled) {
                 Log.info("RADIO CELLULAR --------------------");
                 modem.radioEnable(RADIO_CELLULAR);
                 RGB.control(false);
@@ -598,7 +764,7 @@ void loop()
                 }
             }
             if (Particle.connected()) {
-                runPublishTick();
+                runLtePublishTick();
             } else {
                 transitionTo(AppState::CellularConnect);
             }
@@ -664,7 +830,14 @@ void loop()
 
             if (satellite.connected()) {
                 RGB.color(0,255,255);
-                runPublishTick();
+                const auto budgetState = ntnBudgetCheck();
+                if (budgetState == NtnBudgetState::Leave) {
+                    leaveNtnForBudget();
+                    break;
+                }
+                if (budgetState == NtnBudgetState::Ok) {
+                    runNtnPublishTick();
+                }
             } else {
                 RGB.color(0,255,0);
                 transitionTo(AppState::SatelliteConnect);
@@ -717,6 +890,24 @@ void loop()
             } else {
                 Log.error("Failed to enable Cellular radio");
                 transitionTo(AppState::Fault);
+            }
+            break;
+        }
+
+        // --------------------------------------------------------------------
+        case AppState::NtnBudgetIdle:
+        {
+            // NTN budget used and LTE disabled: keep the satellite radio off.
+            // Reset by reflashing with a new NTN_DATA_OP_BUDGET (or enable LTE
+            // and call resetNtnBudget).
+            if (onEntry()) {
+                Log.warn("NTN BUDGET IDLE --------------------");
+                if (modem.radioEnabled() == RADIO_SATELLITE) {
+                    satellite.disconnect();
+                    satellite.process();
+                }
+                RGB.control(true);
+                RGB.color(255,128,0);
             }
             break;
         }

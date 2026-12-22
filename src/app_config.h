@@ -33,7 +33,45 @@
 //   milliseconds (e.g. `g_cfg.fooS * 1000UL`).
 // =============================================================================
 
+// Minimum gap between constrained-protocol (NTN) sends. A hard floor enforced
+// by the publisher regardless of the backoff schedule below.
 static constexpr int NTN_PUBLISH_INTERVAL_MIN_S = 30;
+
+// =============================================================================
+// NTN publish backoff schedule
+// =============================================================================
+// Every NTN data operation (uplink or downlink) counts against the device's
+// data-op budget, so NTN publishing starts fast for a live demo and then
+// slows down so a device left running does not burn through the budget.
+//
+// The clock starts at the first NTN attach after boot (a reboot starts the
+// schedule over). That first attach publishes immediately. After each publish,
+// the next one is scheduled `intervalS` later, using the row that matches the
+// time of that publish: the first row whose `untilS` is greater than the
+// elapsed time, or the final `untilS = 0` row ("forever").
+//
+// Edit this table to suit your needs. For a fixed interval, use a single row:
+//     { 0, 3600 },   // every hour, forever
+// Intervals below NTN_PUBLISH_INTERVAL_MIN_S are raised to that floor. The
+// last row must have untilS = 0.
+//
+// Default: about 17 ops in the first two days, then about 1.5 a day.
+struct NtnBackoffStep {
+    uint32_t untilS;     // elapsed seconds since first NTN attach; 0 = forever
+    uint32_t intervalS;  // seconds between publishes while in this step
+};
+
+static constexpr NtnBackoffStep kNtnBackoff[] = {
+    {  1 * 3600,  10 * 60   },  // first hour:   every 10 minutes
+    {  2 * 3600,  30 * 60   },  // second hour:  every 30 minutes
+    { 24 * 3600,   4 * 3600 },  // rest of day 1: every 4 hours
+    { 48 * 3600,   8 * 3600 },  // day 2:        every 8 hours
+    {  0,         16 * 3600 },  // after that:   every 16 hours
+};
+
+// Publish interval (seconds) for a publish made `elapsedS` seconds after the
+// first NTN attach. Never below NTN_PUBLISH_INTERVAL_MIN_S.
+uint32_t ntnBackoffIntervalS(uint32_t elapsedS);
 
 struct AppConfig {
     // ---- Feature toggles --------------------------------------------------
@@ -64,16 +102,27 @@ struct AppConfig {
     bool constrainedProtocolOnCellular;
 
     // ---- Publish timing ---------------------------------------------------
-    // Per-stack publish cadence in seconds. Do NOT set the satellite interval
-    // below 10 s.
+    // LTE publish cadence in seconds. NTN publishing follows the kNtnBackoff
+    // schedule above instead of a fixed interval.
     uint32_t ltePublishIntervalS;
-    uint32_t ntnPublishIntervalS;
 
-    // Device vitals (diagnostics) publish cadence in seconds. Vitals are always
-    // published once on (re)connect; this controls the periodic refresh
-    // afterwards. 0 = on-connect only (no periodic vitals). Shares the active
-    // radio's publish path and, on NTN, the single NTN rate-limit bucket.
+    // Device vitals (diagnostics) publish cadence on LTE, in seconds. Vitals
+    // are always published once on LTE (re)connect; this controls the periodic
+    // refresh afterwards. 0 = on-connect only (no periodic vitals).
     uint32_t vitalsIntervalS;
+
+    // Send vitals over NTN. Off by default because every NTN vitals publish
+    // costs a data op. When true, vitals go over NTN once per boot, shortly
+    // after the first NTN publish; never periodically.
+    bool ntnVitalsEnabled;
+
+    // ---- NTN data-op budget ----------------------------------------------
+    // Number of billable NTN data operations (uplinks incl. vitals, plus
+    // downlinks) this device may use before it stops using the satellite
+    // radio. The count is saved in flash and survives reboot and OTA. The
+    // publish that uses the last op carries `"budget_exhausted": true` in its
+    // payload. Changing this value resets the count. 0 = unlimited.
+    uint32_t ntnDataOpBudget;
 
     // ---- NTN payload cap --------------------------------------------------
     // Max ON-WIRE datagram size for outbound NTN publishes, including the

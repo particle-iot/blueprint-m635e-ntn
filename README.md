@@ -12,9 +12,9 @@ An always-on satellite (NTN) demonstration blueprint for the Particle M635e plat
 - **NTN → LTE recovery** via periodic LTE retry
 - **eSIM profile switching** between LTE and NTN profiles
 - **Single publish abstraction** that routes to LTE or NTN automatically
+- **NTN data-op budget guardrail** — a backoff publish schedule and a persistent op counter that stops satellite use before the free-tier budget is exceeded
 - **Verbose USBSerial diagnostics** — signal quality, satellite acquisition, state transitions, publish results, and timing estimates
-- **Simulated LTE loss mode** for testing fallback without leaving coverage
-- **Hardware watchdog** protection against stuck states
+- **Simulated LTE loss** (`FORCE_CELLULAR_TO_SATELLITE_SWITCH`) for testing fallback without leaving coverage
 - **Prebuilt NTN-first binary** for immediate experimentation
 
 ## Requirements
@@ -47,7 +47,7 @@ An always-on satellite (NTN) demonstration blueprint for the Particle M635e plat
 2. Select M-SoM as the device type and then compile and upload the program by plugging in the device to your computer over USB
 3. Modify the `env.json` parameters to update if you are publishing from cellular, satellite or both!
 
-On every boot the application resets all timers and the state machine, enables the watchdog, and reinitialises the modem.
+On every boot the application resets all timers and the state machine, and reinitialises the modem.
 
 ## Antenna Guidance
 
@@ -70,8 +70,9 @@ All runtime behaviour is defined in a single top-level `env.json` file. Workbenc
 | `START_ON_CELLULAR` | bool | `false` | Which radio the device boots on. `true` = LTE-M; `false` = NTN (useful for NTN-first demos). |
 | `CONSTRAINED_PROTOCOL_ON_CELLULAR` | bool | `false` | Testing aid. When `true`, publishes made while on the normal Device OS connection (LTE-M, or WiFi) are routed through the constrained protocol — the same CloudProtocol / secure-UDP datagram stack used over NTN, sent to the NTN ingress — instead of `Particle.publish`. Exercises the exact NTN wire protocol (framing, counters, tags, ACKs, queued downlinks) without waiting for a satellite attach. The Particle cloud session stays up (OTA/console keep working) and the NTN rate limit and payload cap still apply. No fallback: if the secure-UDP session can't initialize, publishes fail visibly in the publish stats. |
 | `LTE_PUBLISH_INTERVAL_S` | uint | `60` | Seconds between publishes while on LTE-M. |
-| `NTN_PUBLISH_INTERVAL_S` | uint | `180` | Seconds between publishes while on NTN. Cannot be set below `30`. |
-| `VITALS_INTERVAL_S` | uint | `600` | Seconds between periodic device-vitals publishes. Vitals are always published once on (re)connect regardless of this value; `0` disables the periodic refresh (on-connect only). |
+| `VITALS_INTERVAL_S` | uint | `600` | Seconds between periodic device-vitals publishes on LTE-M. Vitals are always published once on LTE (re)connect regardless of this value; `0` disables the periodic refresh (on-connect only). Periodic vitals are never sent over NTN. |
+| `NTN_VITALS_ENABLED` | bool | `false` | Send vitals over NTN. Every NTN vitals publish costs a data op, so this is off by default. When `true`, vitals are sent over NTN once per boot, shortly after the first NTN publish. |
+| `NTN_DATA_OP_BUDGET` | uint | `100` | Number of NTN data operations this device may use before it stops using the satellite radio. See [NTN Data Budget](#ntn-data-budget). Changing the value resets the counter. `0` = unlimited. |
 | `NTN_MAX_PAYLOAD_SIZE` | uint | `256` | Max on-wire datagram size for outbound NTN publishes, including the 9-byte Secure UDP overhead when enabled (the protocol frame gets the remainder). Clamped to the transport maximum of 256. |
 | `CELLULAR_DISCONNECTED_TIMEOUT_S` | uint | `600` | Seconds disconnected on LTE before switching to Satellite. There is no cellular "connected" timeout — if LTE is up, we stay. |
 | `SATELLITE_CONNECTED_TIMEOUT_S` | uint | `600` | Seconds connected on Satellite before switching back to test Cellular again. |
@@ -95,9 +96,9 @@ All runtime behaviour is defined in a single top-level `env.json` file. Workbenc
 - LTE enabled, NTN disabled.
 
 **Hybrid (LTE primary, NTN fallback)** — real-world deployment pattern:
-- Both enabled. LTE is used until no successful publish occurs within the failure timeout (default 15 min), then the device switches eSIM profile and attaches to NTN. LTE is retried periodically; on restoration the device returns to LTE.
+- Both enabled. LTE is used until the device has been disconnected from the Particle cloud for `CELLULAR_DISCONNECTED_TIMEOUT_S` (default 10 min); then it switches eSIM profile and attaches to NTN. While on NTN it goes back to try LTE after `SATELLITE_CONNECTED_TIMEOUT_S` connected or `SATELLITE_DISCONNECTED_TIMEOUT_S` without a connection (and never more than their sum, 20 min by default), and stays on LTE if it connects. A return to NTN doesn't trigger a publish by itself; publishes follow the [backoff schedule](#backoff-publish-schedule).
 
-Use the **fake LTE loss** option to exercise the hybrid fallback lifecycle without leaving LTE coverage.
+Set `FORCE_CELLULAR_TO_SATELLITE_SWITCH` to `true` to exercise the hybrid fallback lifecycle without leaving LTE coverage: the device switches to NTN `FORCE_C2S_SWITCH_TIMEOUT_S` after enabling LTE, whether or not LTE is connected.
 
 ## How It Works
 
@@ -106,27 +107,28 @@ Use the **fake LTE loss** option to exercise the hybrid fallback lifecycle witho
 If `INITIAL_ONLINE_TIMEOUT_S > 0`, the device runs `InitialConnect` → `InitialOnline` first before moving to `Start`.
 
 ```
-                              ┌───────┐
-                              │ Start │
-                              └──┬────┘
-                                 │ radioEnable(start radio)
-                                 ▼
-                       ┌──────────────────┐
-                       │ AcquireLocation  │      (one-shot, at boot only)
-                       └──────────┬───────┘
-        radioEnabled() == CELLULAR│ (else: SATELLITE)
-                  ┌───────────────┴───────────┐
-                  ▼                           ▼
-        ┌──────────────────┐        ┌──────────────────┐
-        │ CellularConnect  │        │ SatelliteConnect │
-        └────────┬─────────┘        └────────┬─────────┘
-                 │ Particle.connected()      │ satellite.connected()
-                 ▼                           ▼
-        ┌──────────────────┐        ┌──────────────────┐
-        │  CellularOnline  │        │ SatelliteOnline  │
-        └────────┬─────────┘        └────────┬─────────┘
+                              ┌───────┐   budget used and         ┌───────────────┐
+                              │ Start │──── LTE disabled ────────►│ NtnBudgetIdle │
+                              └──┬────┘                           └───────▲───────┘
+                                 │ radioEnable(start radio)               │
+                                 ▼                                        │
+                       ┌──────────────────┐                               │
+                       │ AcquireLocation  │   (one-shot, at boot only)    │
+                       └──────────┬───────┘                               │
+        radioEnabled() == CELLULAR│ (else: SATELLITE)                     │
+                  ┌───────────────┴───────────┐                           │
+                  ▼                           ▼                           │
+        ┌──────────────────┐        ┌──────────────────┐                  │
+        │ CellularConnect  │        │ SatelliteConnect │                  │
+        └────────┬─────────┘        └────────┬─────────┘                  │
+                 │ Particle.connected()      │ satellite.connected()      │
+                 ▼                           ▼                            │
+        ┌──────────────────┐        ┌──────────────────┐                  │
+        │  CellularOnline  │        │ SatelliteOnline  │── budget used, ──┘
+        └────────┬─────────┘        └────────┬─────────┘     LTE disabled
                  │ cellularShouldSwitch      │ satelliteShouldSwitch
-                 │ ToSatellite()             │ ToCellular()
+                 │ ToSatellite()             │ ToCellular(), or budget
+                 │                           │ used and LTE enabled
                  ▼                           ▼
         ┌──────────────────┐        ┌──────────────────┐
         │ SwitchToSatellite│        │ SwitchToCellular │
@@ -137,7 +139,13 @@ If `INITIAL_ONLINE_TIMEOUT_S > 0`, the device runs `InitialConnect` → `Initial
    (any radioEnable / satellite.begin() failure → Fault → Start)
 ```
 
-**LTE failure definition:** LTE is considered unavailable when no successful LTE publish occurs within the configured timeout window — even if registration, attach, or partial connectivity succeeds.
+**NTN data-op budget states.** Once the [NTN data-op budget](#ntn-data-budget) is used:
+
+- `SatelliteOnline` stops publishing and keeps the session up for up to 60 s, until the cloud acknowledges any pending publishes. It then leaves the satellite radio: to `SwitchToCellular` if LTE is enabled, otherwise to `NtnBudgetIdle`.
+- `Start` doesn't select the satellite radio. With LTE enabled the device starts on LTE (even if `START_ON_CELLULAR` is `false`), and `cellularShouldSwitchToSatellite()` never switches to NTN. With LTE disabled it goes straight to `NtnBudgetIdle`.
+- `NtnBudgetIdle` turns off the satellite radio if it is on, sets the LED to solid orange, and does nothing else. With LTE disabled there's no way to reach the cloud, so the device stays here, across reboots, until you reset the counter: flash firmware with a different `NTN_DATA_OP_BUDGET`, or flash firmware with `FEATURE_LTE_ENABLED` set to `true` and call `resetNtnBudget` over LTE.
+
+**LTE failure definition:** LTE is considered unavailable when the device has been continuously disconnected from the Particle cloud for `CELLULAR_DISCONNECTED_TIMEOUT_S`. Publish results don't affect the decision.
 
 ### Publish Abstraction
 
@@ -147,7 +155,63 @@ The application exposes a single publish call that routes to the LTE or NTN stac
 publisher.publish("event_name", eventData);
 ```
 
-This layer centralises rate limiting (1 message / 30 s on NTN), payload sizing (256-byte NTN limit), retries, logging, metrics, and publish accounting. Message types include vitals payloads, event publishes, and subscribes (all rate-limited on NTN).
+This layer centralises rate limiting (at most 1 message / 30 s on NTN), NTN data-op budget accounting, payload sizing (256-byte NTN limit), retries, logging, metrics, and publish accounting. Message types include vitals payloads, event publishes, and subscribes (all rate-limited on NTN). How often the app publishes on NTN is set by the backoff schedule described below.
+
+### NTN Data Budget
+
+Every NTN data operation counts against the device's data plan. The free tier is **100 NTN data operations per device**. Uplinks and downlinks both count, including vitals; protocol ACKs do not. A send that errors after the modem transmits is still billed. Constrained-protocol sends over LTE (`CONSTRAINED_PROTOCOL_ON_CELLULAR`) do not count, so use that option to test the NTN wire protocol without spending the budget.
+
+#### Backoff publish schedule
+
+NTN publishing starts fast so there is plenty to see during a demo, then slows down so a device left running doesn't use up the budget:
+
+| Time since first NTN attach | Publish every |
+|---|---|
+| Attach | Immediately |
+| 0 – 1 h | 10 minutes |
+| 1 – 2 h | 30 minutes |
+| 2 – 24 h | 4 hours |
+| 24 – 48 h | 8 hours |
+| After 48 h | 16 hours |
+
+That is about 17 ops in the first two days, then about 1.5 a day: a device left connected takes about 2 months to use 100 ops.
+
+- The schedule clock starts at the first NTN attach after boot. Only that attach publishes immediately; later reattaches (for example after an LTE retry in hybrid mode) publish when the next publish is due.
+- After each publish, the next one is scheduled using the row that matches the time of that publish.
+- A reboot, or calling `resetNtnBudget` over LTE, restarts the schedule.
+- The schedule is the `kNtnBackoff` table in `src/app_config.h`. Edit it to suit your needs; for a fixed interval use a single row such as `{ 0, 3600 }`. Intervals below 30 s are raised to 30 s.
+- LTE-M publishing is unaffected and still uses `LTE_PUBLISH_INTERVAL_S`.
+
+#### Op counter
+
+The firmware counts every billable NTN operation and saves the count to the device filesystem (`/ntn_ops.bin`) before each send:
+
+- Each NTN uplink publish (app data or vitals) costs 1 op. A publish the device rejects before it reaches the modem (for example, payload too large) is not counted.
+- Each cloud-initiated request received over NTN (for example a function call) costs **2 ops**: the downlink plus the response uplink. The device can't refuse a downlink, so one that arrives with a single op left takes the count one over the budget.
+- Vitals are off over NTN by default (`NTN_VITALS_ENABLED`); when enabled they cost 1 op per boot.
+
+The publish that uses the last op goes out on its normal schedule with `"budget_exhausted": true` added to its payload, so every op carries app data. (If a downlink uses the last op instead, no publish is marked.) The device then waits up to 60 s for the cloud to acknowledge any pending publishes and stops using the satellite radio entirely, so downlinks can't keep spending ops. With LTE enabled it carries on over LTE-M; with LTE disabled it idles with the LED solid orange. NTN stays off across reboots until the counter is reset.
+
+The remaining budget is shown in:
+- the serial status line (`[NTN ops: used/budget, sess N]`) and the publish stats (`ntnOps: ...`, `bud=` counts blocked publishes),
+- the `budget_remaining` field of the vitals payload (`-1` = unlimited),
+- the `ntnBudgetRemaining` cloud variable (readable over LTE-M; `-1` = unlimited).
+
+#### Resetting the counter
+
+| Action | Resets the counter? |
+|---|---|
+| Reboot | No (restarts the publish schedule only) |
+| OTA firmware update with the same `NTN_DATA_OP_BUDGET` | No |
+| Call the `resetNtnBudget` cloud function (over LTE-M) | Yes, and restarts the publish schedule |
+| Change `NTN_DATA_OP_BUDGET` (in `env.json`, or from the cloud) | Yes, at the next boot |
+| Running Device Doctor | No |
+| Re-running setup.particle.io | No |
+| Restore that reformats the device filesystem | Yes |
+
+Set `NTN_DATA_OP_BUDGET` to `0` for unlimited use on a paid plan.
+
+> This counter is a guardrail for the demo firmware until the Console enforces the budget. It is not intended for production firmware.
 
 ### Location Handling
 
@@ -158,15 +222,12 @@ NTN attach requires location. `USE_ONBOARD_GNSS_FOR_LOCATION` selects how it is 
 
 Acquired location is cached and reused on each NTN attach attempt.
 
-### Watchdog & Recovery
-
-The application watchdog protects against stuck connection state machines, blocked attaches, blocked location acquisition, profile-switching hangs, and publish loop stalls. Repeated attach failures escalate to a modem reset.
-
 ### LED Behaviour
 
 When the NTN radio is enabled, the system LED is overridden to clearly signal NTN acquisition status:
 - Solid Green: NTN is searching
 - Solid Cyan: NTN is successfully registered
+- Solid Orange: NTN data-op budget used and LTE disabled; the device is idle (`NtnBudgetIdle`). See [NTN Data Budget](#ntn-data-budget).
 When on Cellular, the LED retains the normal particle behavior (ie blinking green for network registration, breathing cyan once registered and connected to the Particle cloud)
 
 ## Debug Output Interpretation
@@ -176,7 +237,7 @@ The USBSerial output is designed as a continuous NTN diagnostic environment. Exp
 - **Startup banner** — full runtime configuration at boot
 - **Operating mode** — current mode (NTN vs LTE) reported continuously
 - **Signal metrics** — LTE RSSI/RSRP/SINR and NTN signal quality where available
-- **Satellite activity** — acquisition progress and visible satellites
+- **Satellite activity** — acquisition progress
 - **State transitions** — connection state machine changes, eSIM profile switches, modem transitions
 - **Publish results** — attempts, successes, failure causes, and success/failure counters
 - **Timing estimates** — retry windows and time remaining before fallback/recovery transitions
@@ -188,6 +249,7 @@ The goal is that you can understand what the modem is doing even when an NTN con
 
 - Satellite acquisition can take significantly longer than LTE attach; the timing-estimate log lines show where the device is in the process. First attach can take ~10 minutes.
 - NTN payloads are limited to **256 bytes** and **1 message per 30 seconds** — the publish layer enforces both.
+- Every NTN message, uplink or downlink, uses a data op from the device's budget. See [NTN Data Budget](#ntn-data-budget).
 - NTN latency per packet is on the order of ~10 seconds per message.
 - A valid location is required before NTN attach.
 - Clear sky view is essential; use the diagnostic output to validate placement.
@@ -201,9 +263,8 @@ This application is expected to serve as the demo app for Skylo conformance test
 | Symptom | Things to check |
 |---|---|
 | No NTN attach | Sky visibility, antenna selection/placement, valid location available, NTN eSIM profile installed |
-| Stuck during attach | Watchdog and modem-reset escalation will recover automatically; check state transition logs for the failure cause |
-| Publishes failing on LTE | Expected to trigger NTN fallback after the timeout — check publish failure log lines for cause |
-| Device never falls back to NTN | Verify NTN is enabled in config and the LTE failure timeout; use fake LTE loss mode to force the transition |
+| Stuck during attach | Check state transition logs for the failure cause. With LTE enabled, the device returns to LTE after `SATELLITE_DISCONNECTED_TIMEOUT_S` |
+| Device never falls back to NTN | Verify NTN is enabled in config and check `CELLULAR_DISCONNECTED_TIMEOUT_S`; set `FORCE_CELLULAR_TO_SATELLITE_SWITCH` to force the transition |
 | No location | Set a fixed location in config, or ensure GPS has sky view |
 
 ## License / Support

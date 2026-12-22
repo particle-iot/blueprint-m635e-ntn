@@ -112,6 +112,11 @@ public:
 
     void reset();
 
+    // Outgoing requests still waiting for a response.
+    size_t pendingRequests() const {
+        return outReqs_.size();
+    }
+
 private:
     struct InRequest;
     struct OutRequest;
